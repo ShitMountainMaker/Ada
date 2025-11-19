@@ -184,11 +184,21 @@ if __name__ == "__main__":
     # Load model
     print(f"[Phase0-Eval] Loading base model: {args.model_path}")
     print(f"[Phase0-Eval] Loading Phase-0 checkpoint: {args.phase0_ckpt}")
-    model_args = SimpleNamespace(dtype=args.dtype)
-    model = KangarooModel(args.model_path, args.adapter_path, model_args, EARLY_STOP_LAYER=args.exitlayer)
     
     if not os.path.exists(args.phase0_ckpt):
         raise FileNotFoundError(f"Phase-0 checkpoint not found: {args.phase0_ckpt}")
+    
+    model_args = SimpleNamespace(dtype=args.dtype)
+    # No need to specify expert_intermediate_size - it will be auto-detected from checkpoint
+    model = KangarooModel(
+        args.model_path, 
+        args.adapter_path, 
+        model_args, 
+        EARLY_STOP_LAYER=args.exitlayer,
+        # expert_intermediate_size not specified - auto-detect from checkpoint
+    )
+    
+    # Load checkpoint (will auto-initialize MoE with correct size)
     model.load_phase0_checkpoint(args.phase0_ckpt)
     model.eval()
     
@@ -197,6 +207,8 @@ if __name__ == "__main__":
     print(f"  - model.training: {model.training}")
     print(f"  - num_experts: {model.moe_head.num_experts}")
     print(f"  - top_k (MoEHead): {model.moe_head.top_k}")
+    print(f"  - expert_intermediate_size: {model.moe_head.expert_intermediate_size}")
+    print(f"  - exit_layer: {args.exitlayer}")
     
     tokenizer = AutoTokenizer.from_pretrained(args.model_path)
     do_sample = False

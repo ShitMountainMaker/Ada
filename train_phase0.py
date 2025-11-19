@@ -560,13 +560,85 @@ def train_phase0(args):
                     f"H_teacher={H_teacher:.3f} E0_err={e0_err_rate:.4f} RouterH={router_entropy:.3f}"
                 )
             
-            # Log stage transitions
+            # Log stage transitions and save checkpoints at key milestones
             if global_step == 500 and accelerator.is_local_main_process:
                 print(f"[Phase0-Train][step {global_step}] ✓ Stage 1 complete: E0/E1 KD established")
+                # Save checkpoint at stage 1 completion
+                ckpt_path = os.path.join(args.outdir, f"phase0_moe_step{global_step}.pt")
+                moe_head_to_save = moe_head.module if hasattr(moe_head, "module") else moe_head
+                torch.save(
+                    {
+                        "moe_head": moe_head_to_save.state_dict(),
+                        "hidden_size": hidden_size,
+                        "vocab_size": vocab_size,
+                        "num_experts": args.num_experts,
+                        "top_k": args.top_k,
+                        "kd_temperature": args.kd_temperature,
+                        "global_step": global_step,
+                        "expert_intermediate_size": args.moe_inter_dim,
+                    },
+                    ckpt_path,
+                )
+                print(f"[Phase0-Train] Saved checkpoint to {ckpt_path}")
+            
             if global_step == 5000 and accelerator.is_local_main_process:
                 print(f"[Phase0-Train][step {global_step}] → Stage 3: Coverage ramp begins (0.1→0.3 over 10k steps)")
+                # Save checkpoint at stage 3 start
+                ckpt_path = os.path.join(args.outdir, f"phase0_moe_step{global_step}.pt")
+                moe_head_to_save = moe_head.module if hasattr(moe_head, "module") else moe_head
+                torch.save(
+                    {
+                        "moe_head": moe_head_to_save.state_dict(),
+                        "hidden_size": hidden_size,
+                        "vocab_size": vocab_size,
+                        "num_experts": args.num_experts,
+                        "top_k": args.top_k,
+                        "kd_temperature": args.kd_temperature,
+                        "global_step": global_step,
+                        "expert_intermediate_size": args.moe_inter_dim,
+                    },
+                    ckpt_path,
+                )
+                print(f"[Phase0-Train] Saved checkpoint to {ckpt_path}")
+            
             if global_step == 15000 and accelerator.is_local_main_process:
                 print(f"[Phase0-Train][step {global_step}] ✓ Coverage ramp complete (weight=0.3)")
+                # Save checkpoint at coverage ramp completion
+                ckpt_path = os.path.join(args.outdir, f"phase0_moe_step{global_step}.pt")
+                moe_head_to_save = moe_head.module if hasattr(moe_head, "module") else moe_head
+                torch.save(
+                    {
+                        "moe_head": moe_head_to_save.state_dict(),
+                        "hidden_size": hidden_size,
+                        "vocab_size": vocab_size,
+                        "num_experts": args.num_experts,
+                        "top_k": args.top_k,
+                        "kd_temperature": args.kd_temperature,
+                        "global_step": global_step,
+                        "expert_intermediate_size": args.moe_inter_dim,
+                    },
+                    ckpt_path,
+                )
+                print(f"[Phase0-Train] Saved checkpoint to {ckpt_path}")
+            
+            # Regular checkpoint saving every save_interval steps
+            if global_step % args.save_interval == 0 and accelerator.is_local_main_process:
+                ckpt_path = os.path.join(args.outdir, f"phase0_moe_step{global_step}.pt")
+                moe_head_to_save = moe_head.module if hasattr(moe_head, "module") else moe_head
+                torch.save(
+                    {
+                        "moe_head": moe_head_to_save.state_dict(),
+                        "hidden_size": hidden_size,
+                        "vocab_size": vocab_size,
+                        "num_experts": args.num_experts,
+                        "top_k": args.top_k,
+                        "kd_temperature": args.kd_temperature,
+                        "global_step": global_step,
+                        "expert_intermediate_size": args.moe_inter_dim,
+                    },
+                    ckpt_path,
+                )
+                print(f"[Phase0-Train] Saved regular checkpoint to {ckpt_path}")
 
         # Aggregate loss across processes for logging
         avg_loss = epoch_loss / max(num_batches, 1)
@@ -586,6 +658,7 @@ def train_phase0(args):
                     "num_experts": args.num_experts,
                     "top_k": args.top_k,
                     "kd_temperature": args.kd_temperature,
+                    "expert_intermediate_size": args.moe_inter_dim,  # Save for inference compatibility
                 },
                 ckpt_path,
             )
@@ -628,6 +701,7 @@ if __name__ == "__main__":
     parser.add_argument("--weight_bal", type=float, default=0.01, help="Router load balance loss weight")
     parser.add_argument("--cov_topk", type=int, default=8)
     parser.add_argument("--log_interval", type=int, default=1000)
+    parser.add_argument("--save_interval", type=int, default=2000, help="Save checkpoint every N steps (default 2000)")
 
     args = parser.parse_args()
     train_phase0(args)
