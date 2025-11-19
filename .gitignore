@@ -1,1 +1,8 @@
 __pycache__
+
+# Downloaded model checkpoints and caches
+/cache/
+cache/
+cache/CKPT/
+history/
+saved/
