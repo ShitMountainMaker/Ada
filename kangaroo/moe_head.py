@@ -21,6 +21,7 @@ class MoEHead(nn.Module):
         num_experts: int = 8,
         top_k: int = 2,
         use_residual: bool = True,
+        expert_intermediate_size: int = None,
     ) -> None:
         super().__init__()
         self.hidden_size = hidden_size
@@ -28,6 +29,13 @@ class MoEHead(nn.Module):
         self.num_experts = num_experts
         self.top_k = top_k
         self.use_residual = use_residual
+        
+        # If not specified, use hidden_size as intermediate (much smaller than 4*hidden_size)
+        # For Llama-7B (4096), this reduces 16384 -> 4096 (4x smaller)
+        if expert_intermediate_size is None:
+            self.expert_intermediate_size = hidden_size
+        else:
+            self.expert_intermediate_size = expert_intermediate_size
 
         # Router: h -> scores over experts
         self.router = nn.Linear(hidden_size, num_experts, bias=False)
@@ -36,9 +44,9 @@ class MoEHead(nn.Module):
         self.experts = nn.ModuleList(
             [
                 nn.Sequential(
-                    nn.Linear(hidden_size, 4 * hidden_size, bias=False),
+                    nn.Linear(hidden_size, self.expert_intermediate_size, bias=False),
                     nn.SiLU(),
-                    nn.Linear(4 * hidden_size, hidden_size, bias=False),
+                    nn.Linear(self.expert_intermediate_size, hidden_size, bias=False),
                 )
                 for _ in range(num_experts)
             ]

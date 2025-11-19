@@ -55,6 +55,7 @@ class KangarooModel(nn.Module):
             vocab_size=config.vocab_size,
             num_experts=8,
             top_k=2,
+            expert_intermediate_size=1024,  # Use smaller intermediate size (default 1024)
         ).to(self.base_model.device)
 
         if args.dtype == "float16":

@@ -213,6 +213,7 @@ def train_phase0(args):
         num_experts=args.num_experts,
         top_k=args.top_k,
         use_residual=True,
+        expert_intermediate_size=args.moe_inter_dim,
     ).to(device).float()
     moe_head.set_lm_head_weight(head.weight.data)
     # Freeze shared lm_head inside MoE
@@ -260,7 +261,13 @@ def train_phase0(args):
     # First step sanity check
     if accelerator.is_local_main_process:
         n_train = sum(p.numel() for p in moe_head.parameters() if p.requires_grad)
-        print(f"[Phase0-Train] Trainable params (MoE only): {n_train/1e6:.2f}M")
+        n_router = sum(p.numel() for p in moe_head.router.parameters() if p.requires_grad)
+        n_experts = sum(p.numel() for p in moe_head.experts.parameters() if p.requires_grad)
+        print(f"[Phase0-Train] MoE Parameters:")
+        print(f"         - Router: {n_router/1e6:.2f}M")
+        print(f"         - Experts (8x): {n_experts/1e6:.2f}M")
+        print(f"         - Total trainable: {n_train/1e6:.2f}M")
+        print(f"         - Expert intermediate size: {moe_head.module.expert_intermediate_size if hasattr(moe_head, 'module') else moe_head.expert_intermediate_size}")
         print(f"[Phase0-Train] Training Strategy:")
         print(f"         - Stage 1 (0-500): Focus on E0/E1 KD (cov=0, bal={args.weight_bal})")
         print(f"         - Stage 2 (500-5000): +Diversity (div={args.weight_div})")
@@ -357,6 +364,7 @@ def train_phase0(args):
             # 5) Coverage loss: Per-position union, ONLY for non-E0 experts (E1-E7)
             # Progressive ramp: 0 until step 5000, then 0.1→0.3 over 10k steps
             # Following L12 approach: use discrete token union + teacher logprob (no softmax on expert_logits)
+            # 🚀 Optimization: Sample max 128 positions to avoid performance bottleneck
             cov_loss = torch.tensor(0.0, device=device)
             weight_cov_effective = 0.0
             
@@ -374,36 +382,42 @@ def train_phase0(args):
                 # Then check how much teacher probability mass is covered by this union
                 cov_per_pos_list = []
                 
-                for b in range(B):
-                    for t in range(T):
-                        if loss_mask[b, t].item() == 0:
-                            continue
-                        
-                        # Get E0 index for this position (to exclude it)
-                        e0_idx = topk_indices[b, t, 0].item()
-                        
-                        # Collect discrete token predictions from all experts EXCEPT E0
-                        expert_tokens = []
-                        for e in range(E):
-                            if e == e0_idx:
-                                continue  # Skip E0
-                            # Argmax directly on logits (no softmax needed)
-                            pred_token = torch.argmax(expert_logits[b, t, e, :], dim=-1).item()
-                            expert_tokens.append(pred_token)
-                        
-                        # Union of non-E0 experts' discrete predictions
-                        S_union = torch.tensor(list(set(expert_tokens)), device=device, dtype=torch.long)
-                        
-                        # Get teacher's probability mass on this union (using log-space for stability)
-                        # teacher_logprob[b, t, :] is [V] log-probs
-                        teacher_logprob_union = teacher_logprob[b, t, S_union]  # [|S_union|]
-                        
-                        # Sum probability mass: exp(logsumexp(log_probs)) 
-                        # But we want to maximize coverage, so minimize negative logsumexp
-                        coverage_logsum = torch.logsumexp(teacher_logprob_union, dim=0)  # scalar
-                        
-                        # Negative because we want to maximize (gradient descent minimizes)
-                        cov_per_pos_list.append(-coverage_logsum)
+                # 🚀 Optimization: Sample at most 128 valid positions (10x+ speedup)
+                valid_indices = torch.nonzero(loss_mask, as_tuple=False)  # [N, 2] where each row is (b, t)
+                if valid_indices.size(0) > 128:
+                    perm = torch.randperm(valid_indices.size(0), device=device)
+                    sampled_indices = valid_indices[perm[:128]]
+                else:
+                    sampled_indices = valid_indices
+                
+                for idx in sampled_indices:
+                    b, t = idx[0].item(), idx[1].item()
+                    
+                    # Get E0 index for this position (to exclude it)
+                    e0_idx = topk_indices[b, t, 0].item()
+                    
+                    # Collect discrete token predictions from all experts EXCEPT E0
+                    expert_tokens = []
+                    for e in range(E):
+                        if e == e0_idx:
+                            continue  # Skip E0
+                        # Argmax directly on logits (no softmax needed)
+                        pred_token = torch.argmax(expert_logits[b, t, e, :], dim=-1).item()
+                        expert_tokens.append(pred_token)
+                    
+                    # Union of non-E0 experts' discrete predictions
+                    S_union = torch.tensor(list(set(expert_tokens)), device=device, dtype=torch.long)
+                    
+                    # Get teacher's probability mass on this union (using log-space for stability)
+                    # teacher_logprob[b, t, :] is [V] log-probs
+                    teacher_logprob_union = teacher_logprob[b, t, S_union]  # [|S_union|]
+                    
+                    # Sum probability mass: exp(logsumexp(log_probs)) 
+                    # But we want to maximize coverage, so minimize negative logsumexp
+                    coverage_logsum = torch.logsumexp(teacher_logprob_union, dim=0)  # scalar
+                    
+                    # Negative because we want to maximize (gradient descent minimizes)
+                    cov_per_pos_list.append(-coverage_logsum)
                 
                 if len(cov_per_pos_list) > 0:
                     cov_loss = torch.stack(cov_per_pos_list).mean() * weight_cov_effective
@@ -602,6 +616,7 @@ if __name__ == "__main__":
 
     parser.add_argument("--num_experts", type=int, default=8)
     parser.add_argument("--top_k", type=int, default=2)
+    parser.add_argument("--moe_inter_dim", type=int, default=1024, help="Expert intermediate dimension (default 1024, much smaller than 4*4096=16384)")
 
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--weight_decay", type=float, default=0.0)
