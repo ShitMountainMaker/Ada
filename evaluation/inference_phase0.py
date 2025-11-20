@@ -116,9 +116,10 @@ def phase0_forward(inputs, model, tokenizer, max_new_tokens, do_sample=False, ma
             )  # [B, 1, H]
 
             # MoE head on adapter output (last token)
-            expert_logits, _ = model.moe_head(adapter_out_new)  # [B, 1, E, V]
+            expert_logits, router_probs = model.moe_head(adapter_out_new)  # [B, 1, E, V], [B, 1, E]
             B, _, E, V = expert_logits.shape
             expert_logits_last = expert_logits[:, -1, :, :]  # [B, E, V]
+            router_probs_last = router_probs[:, -1, :]       # [B, E]
 
             # Per-expert top-1 tokens
             draft_tokens_k = torch.argmax(expert_logits_last, dim=-1)  # [B, E]
@@ -132,7 +133,12 @@ def phase0_forward(inputs, model, tokenizer, max_new_tokens, do_sample=False, ma
 
             teacher_top1_token = teacher_top1[0].item()
             hit_k = (S_K_tokens == teacher_top1_token).any().item()
-            hit_1 = (draft_tokens_k[0, 0].item() == teacher_top1_token)
+            
+            # ✅ R@1: Use router's top-1 expert (E0) instead of expert[0]
+            # This aligns with training where E0 = router's argmax expert
+            e0_idx = torch.argmax(router_probs_last, dim=-1)  # [B] - router's top-1 expert index
+            token_e0 = draft_tokens_k[torch.arange(B, device=device), e0_idx]  # [B] - E0's top-1 token
+            hit_1 = (token_e0[0].item() == teacher_top1_token)
 
             # Record stats
             accept_length_list.append(1 if hit_k else 0)
