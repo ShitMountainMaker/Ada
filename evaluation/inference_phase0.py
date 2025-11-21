@@ -32,6 +32,10 @@ global_recall_stats = {
     "hits_k": [],
     "hits_1": [],
     "distinct_ratios": [],
+    "e0_correct": [],      # E0 (router top-1) 猜对
+    "e1_rescue": [],       # E0 错 + E1 (router top-2) 对
+    "other_rescue": [],    # E0/E1 都错，其他 expert 救场
+    "total_accepted": [],  # 总接受步数 (R@K)
 }
 
 
@@ -59,6 +63,10 @@ def phase0_forward(inputs, model, tokenizer, max_new_tokens, do_sample=False, ma
     device = context_tokens.device
     token_eos = tokenizer.eos_token_id
     batch_size, context_length = context_tokens.shape
+    
+    # Debug: track token count for first 3 tokens across all samples
+    if not hasattr(phase0_forward, 'debug_token_count'):
+        phase0_forward.debug_token_count = 0
     
     # Output buffer
     global_tokens = torch.ones((batch_size, max_length), dtype=torch.long, device=device) * token_eos
@@ -134,11 +142,86 @@ def phase0_forward(inputs, model, tokenizer, max_new_tokens, do_sample=False, ma
             teacher_top1_token = teacher_top1[0].item()
             hit_k = (S_K_tokens == teacher_top1_token).any().item()
             
-            # ✅ R@1: Use router's top-1 expert (E0) instead of expert[0]
-            # This aligns with training where E0 = router's argmax expert
-            e0_idx = torch.argmax(router_probs_last, dim=-1)  # [B] - router's top-1 expert index
-            token_e0 = draft_tokens_k[torch.arange(B, device=device), e0_idx]  # [B] - E0's top-1 token
-            hit_1 = (token_e0[0].item() == teacher_top1_token)
+            # ✅ E0/E1 归因统计（新增，复杂度 O(E)）
+            # 找到每个 unique token 对应的 router 最高概率的 expert
+            unique_candidates = torch.unique(draft_tokens_k[0])  # [K_unique]
+            expert_for_candidate = []
+            for cand in unique_candidates:
+                mask = (draft_tokens_k[0] == cand)
+                expert_probs = router_probs_last[0].clone()
+                expert_probs[~mask] = -float('inf')
+                best_expert_idx = torch.argmax(expert_probs).item()
+                expert_for_candidate.append(best_expert_idx)
+            
+            # Router 的 top-2 experts（E0/E1）
+            top2_experts = torch.topk(router_probs_last[0], k=min(2, len(router_probs_last[0])), dim=-1).indices
+            e0_idx = top2_experts[0].item()
+            e1_idx = top2_experts[1].item() if len(top2_experts) > 1 else -1
+            
+            e0_token = draft_tokens_k[0, e0_idx].item()
+            e1_token = draft_tokens_k[0, e1_idx].item() if e1_idx >= 0 else -1
+            
+            # Debug output for first 3 tokens globally
+            if phase0_forward.debug_token_count < 3:
+                print(f"\n{'='*70}", flush=True)
+                print(f"🔍 Debug Token {phase0_forward.debug_token_count + 1}", flush=True)
+                print(f"{'='*70}", flush=True)
+                print(f"Teacher token: {tokenizer.decode([teacher_top1_token])} (id={teacher_top1_token})", flush=True)
+                print(f"E0 (router top-1, expert {e0_idx}): {tokenizer.decode([e0_token])} (id={e0_token})", flush=True)
+                print(f"E1 (router top-2, expert {e1_idx}): {tokenizer.decode([e1_token])} (id={e1_token})", flush=True)
+                print(f"Router probs (top-2): E{e0_idx}={router_probs_last[0][e0_idx]:.3f}, E{e1_idx}={router_probs_last[0][e1_idx]:.3f}", flush=True)
+                print(f"All candidates: {[tokenizer.decode([t.item()]) for t in unique_candidates]}", flush=True)
+            
+            # 判定谁猜中了（如果有人猜中）
+            if hit_k:
+                hit_idx = (unique_candidates == teacher_top1_token).nonzero(as_tuple=True)[0][0].item()
+                hit_expert = expert_for_candidate[hit_idx]
+                
+                if hit_expert == e0_idx:
+                    if phase0_forward.debug_token_count < 3:
+                        print(f"✅ Result: E0 Correct (E{e0_idx} predicted correctly)", flush=True)
+                        print(f"{'='*70}\n", flush=True)
+                    global_recall_stats["e0_correct"].append(1.0)
+                    global_recall_stats["e1_rescue"].append(0.0)
+                    global_recall_stats["other_rescue"].append(0.0)
+                elif hit_expert == e1_idx:
+                    if e0_token != teacher_top1_token:  # E0 错 + E1 对
+                        if phase0_forward.debug_token_count < 3:
+                            print(f"✅ Result: E1 Rescue! (E{e0_idx} wrong, E{e1_idx} correct)", flush=True)
+                            print(f"{'='*70}\n", flush=True)
+                        global_recall_stats["e0_correct"].append(0.0)
+                        global_recall_stats["e1_rescue"].append(1.0)
+                        global_recall_stats["other_rescue"].append(0.0)
+                    else:  # E0/E1 都对，功劳归 E0
+                        if phase0_forward.debug_token_count < 3:
+                            print(f"✅ Result: E0 Correct (E1 also correct)", flush=True)
+                            print(f"{'='*70}\n", flush=True)
+                        global_recall_stats["e0_correct"].append(1.0)
+                        global_recall_stats["e1_rescue"].append(0.0)
+                        global_recall_stats["other_rescue"].append(0.0)
+                else:  # 其他 expert 救场
+                    if phase0_forward.debug_token_count < 3:
+                        print(f"✅ Result: Other Rescue (Expert {hit_expert} correct)", flush=True)
+                        print(f"{'='*70}\n", flush=True)
+                    global_recall_stats["e0_correct"].append(0.0)
+                    global_recall_stats["e1_rescue"].append(0.0)
+                    global_recall_stats["other_rescue"].append(1.0)
+                
+                global_recall_stats["total_accepted"].append(1.0)
+            else:
+                if phase0_forward.debug_token_count < 3:
+                    print(f"❌ Result: MISS (no expert predicted correctly)", flush=True)
+                    print(f"{'='*70}\n", flush=True)
+                # 全错
+                global_recall_stats["e0_correct"].append(0.0)
+                global_recall_stats["e1_rescue"].append(0.0)
+                global_recall_stats["other_rescue"].append(0.0)
+                global_recall_stats["total_accepted"].append(0.0)
+            
+            phase0_forward.debug_token_count += 1
+            
+            # 原有的 R@1 统计（保持兼容）
+            hit_1 = (e0_token == teacher_top1_token)
 
             # Record stats
             accept_length_list.append(1 if hit_k else 0)
@@ -228,40 +311,67 @@ if __name__ == "__main__":
     os.makedirs(output_base_dir, exist_ok=True)
     print(f"[Phase0-Eval] Output directory: {output_base_dir}")
     
-    # Run evaluation (3 runs like original Kangaroo)
-    for run in range(3):
-        answer_file = os.path.join(output_base_dir, f"{run}.jsonl")
-        print(f"[Phase0-Eval] Output to {answer_file}")
+    # Run evaluation (single run only)
+    answer_file = os.path.join(output_base_dir, "answer.jsonl")
+    print(f"[Phase0-Eval] Output to {answer_file}")
+    
+    # Reset global stats
+    global_recall_stats["hits_k"].clear()
+    global_recall_stats["hits_1"].clear()
+    global_recall_stats["distinct_ratios"].clear()
+    global_recall_stats["e0_correct"].clear()
+    global_recall_stats["e1_rescue"].clear()
+    global_recall_stats["other_rescue"].clear()
+    global_recall_stats["total_accepted"].clear()
+    
+    run_eval(
+        model=model,
+        tokenizer=tokenizer,
+        forward_func=phase0_forward,
+        model_id=args.model_id,
+        question_file=question_file,
+        question_begin=args.question_begin,
+        question_end=args.question_end,
+        answer_file=answer_file,
+        max_new_tokens=args.max_new_tokens,
+        num_choices=args.num_choices,
+        num_gpus_per_model=args.num_gpus_per_model,
+        num_gpus_total=args.num_gpus_total,
+        do_sample=do_sample,
+        EARLY_STOP_LAYER=args.exitlayer,
+    )
+    
+    reorg_answer_file(answer_file)
+    
+    # Print Recall@K stats
+    if len(global_recall_stats["hits_k"]) > 0:
+        recall_k = sum(global_recall_stats["hits_k"]) / len(global_recall_stats["hits_k"])
+        recall_1 = sum(global_recall_stats["hits_1"]) / len(global_recall_stats["hits_1"])
+        distinct = sum(global_recall_stats["distinct_ratios"]) / len(global_recall_stats["distinct_ratios"])
         
-        # Reset global stats for this run
-        global_recall_stats["hits_k"].clear()
-        global_recall_stats["hits_1"].clear()
-        global_recall_stats["distinct_ratios"].clear()
+        # E0/E1 补位统计
+        total_steps = len(global_recall_stats["total_accepted"])
+        accepted_steps = sum(global_recall_stats["total_accepted"])
+        e0_correct = sum(global_recall_stats["e0_correct"])
+        e1_rescue = sum(global_recall_stats["e1_rescue"])
+        other_rescue = sum(global_recall_stats["other_rescue"])
         
-        run_eval(
-            model=model,
-            tokenizer=tokenizer,
-            forward_func=phase0_forward,
-            model_id=args.model_id,
-            question_file=question_file,
-            question_begin=args.question_begin,
-            question_end=args.question_end,
-            answer_file=answer_file,
-            max_new_tokens=args.max_new_tokens,
-            num_choices=args.num_choices,
-            num_gpus_per_model=args.num_gpus_per_model,
-            num_gpus_total=args.num_gpus_total,
-            do_sample=do_sample,
-            EARLY_STOP_LAYER=args.exitlayer,
-        )
+        print(f"\n{'='*70}")
+        print(f"[Phase0-Eval] Final Results")
+        print(f"{'='*70}")
+        print(f"Recall@K:       {recall_k*100:.2f}%  (union 命中率)")
+        print(f"Recall@1 (E0):  {recall_1*100:.2f}%  (router top-1 命中率)")
+        print(f"Distinct:       {distinct:.3f}")
+        print(f"\n📊 E0/E1 Contribution Breakdown:")
+        print(f"  Total Steps:       {total_steps}")
+        print(f"  Accepted:          {int(accepted_steps)} ({accepted_steps/total_steps*100:.2f}%)")
+        print(f"    ├─ E0 Correct:   {int(e0_correct)} ({e0_correct/total_steps*100:.2f}%)")
+        print(f"    ├─ E1 Rescue:    {int(e1_rescue)} ({e1_rescue/total_steps*100:.2f}%)")
+        print(f"    └─ Other Rescue: {int(other_rescue)} ({other_rescue/total_steps*100:.2f}%)")
         
-        reorg_answer_file(answer_file)
-        
-        # Print Recall@K stats for this run
-        if len(global_recall_stats["hits_k"]) > 0:
-            recall_k = sum(global_recall_stats["hits_k"]) / len(global_recall_stats["hits_k"])
-            recall_1 = sum(global_recall_stats["hits_1"]) / len(global_recall_stats["hits_1"])
-            distinct = sum(global_recall_stats["distinct_ratios"]) / len(global_recall_stats["distinct_ratios"])
-            print(f"[Phase0-Eval] Run {run+1} Recall@K: {recall_k*100:.2f}% | Recall@1: {recall_1*100:.2f}% | Distinct: {distinct:.3f}")
+        if accepted_steps > 0:
+            e1_contribution = e1_rescue / accepted_steps
+            print(f"\n✅ E1 Contribution: {e1_contribution*100:.2f}% of accepted steps")
+        print(f"{'='*70}\n")
     
     print(f"[Phase0-Eval] Evaluation complete. Check output at {output_base_dir}/")

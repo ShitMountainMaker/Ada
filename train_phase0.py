@@ -244,7 +244,7 @@ def train_phase0(args):
         print(f"[Phase0-Train] Hidden size={hidden_size}, vocab size={vocab_size}")
         print(
             f"[Phase0-Train] MoE: num_experts={args.num_experts}, top_k={args.top_k}, "
-            f"T_kd={args.kd_temperature}, weight_kd={args.weight_kd}, "
+            f"T_kd={args.kd_temperature}, weight_kd={args.weight_kd}, weight_kd_e1={args.weight_kd_e1}, "
             f"weight_cov={args.weight_cov}, weight_div={args.weight_div}"
         )
         if args.num_experts >= 2:
@@ -252,8 +252,10 @@ def train_phase0(args):
                 "[STAT] Dynamic E0 vs E1 KD Target (Router-Based, Complementary Correction):\n"
                 "         - E0: Router's top-1 expert (per position) learns full teacher at ALL positions (maintain R@1)\n"
                 "         - E1: Router's 2nd expert (per position) learns teacher ONLY at positions where E0 makes errors (complementary correction → R@K)\n"
-                "         - Coverage loss: ONLY applied to E2-E7 (excludes E0 to avoid interfering with KD)\n"
-                "         - Per-position union: Each position computes its own coverage independently"
+                "         - Coverage loss: ONLY applied to router top-2 (E0+E1 union), NOT all 8 experts\n"
+                "           * E0+E1 maximize teacher coverage together (inference uses their union)\n"
+                "           * E2-E7 serve as pure backup (no forced coverage → less waste)\n"
+                "         - Per-position union: Each position computes its own E0+E1 union independently"
             )
 
     global_step = 0
@@ -359,12 +361,15 @@ def train_phase0(args):
                     kd_e1 = (kd_e1_per_pos * error_mask).sum() / (error_mask.sum() + 1e-8)
                     kd_e1 = kd_e1 * (T_kd * T_kd)
 
-            kd_loss = args.weight_kd * (kd_e0 + kd_e1)
+            # 🎯 KEY: E1 gets higher weight (2x by default) since it trains on fewer samples
+            kd_loss = args.weight_kd * kd_e0 + args.weight_kd_e1 * kd_e1
 
-            # 5) Coverage loss: Per-position union, ONLY for non-E0 experts (E1-E7)
+            # 5) Coverage loss: Per-position union, ONLY for router top-2 (E0+E1)
+            # 🎯 KEY CHANGE: Focus coverage on experts router actually uses (E0, E1)
+            #    - E0: Router's favorite, learns most patterns (via KD)
+            #    - E1: Router's 2nd choice, learns E0's blind spots (rescue)
+            #    - E2-E7: Pure backup, no forced coverage (reduces waste)
             # Progressive ramp: 0 until step 5000, then 0.1→0.3 over 10k steps
-            # Following L12 approach: use discrete token union + teacher logprob (no softmax on expert_logits)
-            # 🚀 Optimization: Sample max 128 positions to avoid performance bottleneck
             cov_loss = torch.tensor(0.0, device=device)
             weight_cov_effective = 0.0
             
@@ -378,11 +383,10 @@ def train_phase0(args):
                     ramp = (global_step - 5000) / 10000.0
                     weight_cov_effective = cov_base + (cov_max - cov_base) * ramp
                 
-                # Per-position union: for each position, get discrete tokens from E1-E7 (exclude E0)
-                # Then check how much teacher probability mass is covered by this union
+                # Per-position union: E0 + E1 (router top-2)
                 cov_per_pos_list = []
                 
-                # 🚀 Optimization: Sample at most 128 valid positions (10x+ speedup)
+                # 🚀 Optimization: Sample at most 128 valid positions
                 valid_indices = torch.nonzero(loss_mask, as_tuple=False)  # [N, 2] where each row is (b, t)
                 if valid_indices.size(0) > 128:
                     perm = torch.randperm(valid_indices.size(0), device=device)
@@ -393,30 +397,22 @@ def train_phase0(args):
                 for idx in sampled_indices:
                     b, t = idx[0].item(), idx[1].item()
                     
-                    # Get E0 index for this position (to exclude it)
+                    # Get router's top-2 expert indices
                     e0_idx = topk_indices[b, t, 0].item()
+                    e1_idx = topk_indices[b, t, 1].item() if topk_indices.size(-1) >= 2 else e0_idx
                     
-                    # Collect discrete token predictions from all experts EXCEPT E0
-                    expert_tokens = []
-                    for e in range(E):
-                        if e == e0_idx:
-                            continue  # Skip E0
-                        # Argmax directly on logits (no softmax needed)
-                        pred_token = torch.argmax(expert_logits[b, t, e, :], dim=-1).item()
-                        expert_tokens.append(pred_token)
+                    # Get discrete token predictions from E0 and E1
+                    e0_token = torch.argmax(expert_logits[b, t, e0_idx, :], dim=-1).item()
+                    e1_token = torch.argmax(expert_logits[b, t, e1_idx, :], dim=-1).item()
                     
-                    # Union of non-E0 experts' discrete predictions
-                    S_union = torch.tensor(list(set(expert_tokens)), device=device, dtype=torch.long)
+                    # Union of E0 + E1 predictions
+                    S_union = torch.tensor(list(set([e0_token, e1_token])), device=device, dtype=torch.long)
                     
-                    # Get teacher's probability mass on this union (using log-space for stability)
-                    # teacher_logprob[b, t, :] is [V] log-probs
+                    # Get teacher's probability mass on this union
                     teacher_logprob_union = teacher_logprob[b, t, S_union]  # [|S_union|]
                     
-                    # Sum probability mass: exp(logsumexp(log_probs)) 
-                    # But we want to maximize coverage, so minimize negative logsumexp
+                    # Maximize coverage: minimize negative logsumexp
                     coverage_logsum = torch.logsumexp(teacher_logprob_union, dim=0)  # scalar
-                    
-                    # Negative because we want to maximize (gradient descent minimizes)
                     cov_per_pos_list.append(-coverage_logsum)
                 
                 if len(cov_per_pos_list) > 0:
@@ -506,6 +502,23 @@ def train_phase0(args):
                         e1_errors = ((e1_preds_all != teacher_top1) & (loss_mask > 0)).float()
                         e1_err_rate_monitored = e1_errors.sum().item() / (loss_mask.sum().item() + 1e-8)
                     
+                    # 🎯 NEW: E1 Rescue Efficiency (核心指标：E1在E0错误时的救场成功率)
+                    e1_rescue_efficiency = 0.0
+                    if E >= 2 and expert_logits_topk.size(2) >= 2:
+                        pred_e0 = torch.argmax(logits_e0, dim=-1)  # [B, T]
+                        pred_e1 = torch.argmax(expert_logits_topk[:, :, 1, :], dim=-1)  # [B, T]
+                        
+                        # E0 错了吗？
+                        e0_wrong_mask = (pred_e0 != teacher_top1) & (loss_mask > 0)
+                        num_e0_wrong = e0_wrong_mask.sum().float() + 1e-8
+                        
+                        # 在 E0 错的时候，E1 对了吗？
+                        e1_rescue_mask = e0_wrong_mask & (pred_e1 == teacher_top1)
+                        num_e1_rescue = e1_rescue_mask.sum().float()
+                        
+                        # E1 救场成功率 (越高越好，目标>40%)
+                        e1_rescue_efficiency = (num_e1_rescue / num_e0_wrong).item()
+                    
                     # 4) Router entropy (should be ~log(E) for uniform, ~2.08 for E=8)
                     valid_router_probs = router_probs[loss_mask > 0]  # [M, E]
                     router_entropy = -(valid_router_probs * torch.log(valid_router_probs + 1e-9)).sum(dim=-1).mean().item()
@@ -524,6 +537,7 @@ def train_phase0(args):
                 print(
                     f"[Metrics@{global_step}] H_teacher={H_teacher_avg:.3f} | H_router={router_entropy:.3f}/{router_entropy_max:.2f} | "
                     f"E0_err={e0_err_rate_monitored:.4f} E1_err={e1_err_rate_monitored:.4f} | "
+                    f"E1_Rescue_Eff={e1_rescue_efficiency:.2%} | "
                     f"max_load={max_expert_load:.3f} | cov_w={weight_cov_effective:.3f}"
                 )
 
@@ -696,6 +710,7 @@ if __name__ == "__main__":
     parser.add_argument("--epochs", type=int, default=1)
     parser.add_argument("--kd_temperature", type=float, default=1.7)
     parser.add_argument("--weight_kd", type=float, default=1.0)
+    parser.add_argument("--weight_kd_e1", type=float, default=2.0, help="Higher weight for E1 residual learning (default 2.0 since E1 trains on fewer samples)")
     parser.add_argument("--weight_cov", type=float, default=0.0)
     parser.add_argument("--weight_div", type=float, default=0.05)
     parser.add_argument("--weight_bal", type=float, default=0.01, help="Router load balance loss weight")
