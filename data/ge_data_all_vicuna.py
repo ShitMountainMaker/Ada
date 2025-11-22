@@ -150,6 +150,9 @@ def ge(data):
     # exit at layer2 for vicuna-7B and layer3 for vicuna-13B 
     td[f"hidden_state_layer2"] = outs_big.hidden_states[2].cpu()[0]
     td[f"hidden_state_layer3"] = outs_big.hidden_states[3].cpu()[0]
+    # deeper layers
+    td[f"hidden_state_layer4"] = outs_big.hidden_states[4].cpu()[0]
+    td[f"hidden_state_layer6"] = outs_big.hidden_states[6].cpu()[0]
     td[f"hidden_state"] = outs_big.hidden_states[-1].cpu()[0]
     return td
 
