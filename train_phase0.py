@@ -202,9 +202,9 @@ def train_phase0(args):
         torch.load(os.path.join(args.adapterpath, "pytorch_model.bin"), map_location="cpu"),
         strict=False,
     )
-    adapter_model = adapter_model.to(device).float().eval()
-    for p in adapter_model.parameters():
-        p.requires_grad = False
+    adapter_model = adapter_model.to(device).float()
+    # ✅ Unfreeze adapter for differential learning rate training
+    # (Adapter uses 1/10 learning rate to prevent catastrophic forgetting)
 
     # 4) MoE head on top of adapter output
     moe_head = MoEHead(
@@ -226,9 +226,18 @@ def train_phase0(args):
         head, adapter_model, moe_head, dataloader
     )
 
-    # Only train router + experts (after wrapping)
-    train_params = [p for p in moe_head.parameters() if p.requires_grad]
-    optimizer = optim.AdamW(train_params, lr=args.lr, weight_decay=args.weight_decay)
+    # ✅ Differential learning rates: Adapter (1e-5) + MoE (1e-4)
+    optimizer_grouped_parameters = [
+        {
+            "params": [p for p in adapter_model.parameters() if p.requires_grad],
+            "lr": args.adapter_lr,  # 1e-5: Fine-tune adapter slowly to prevent forgetting
+        },
+        {
+            "params": [p for p in moe_head.parameters() if p.requires_grad],
+            "lr": args.lr,  # 1e-4: Train MoE head normally for fast convergence
+        },
+    ]
+    optimizer = optim.AdamW(optimizer_grouped_parameters, weight_decay=args.weight_decay)
     optimizer = accelerator.prepare(optimizer)
 
     # Optional assertion: check requested num_gpus vs actual processes
@@ -244,15 +253,17 @@ def train_phase0(args):
         print(f"[Phase0-Train] Hidden size={hidden_size}, vocab size={vocab_size}")
         print(
             f"[Phase0-Train] MoE: num_experts={args.num_experts}, top_k={args.top_k}, "
-            f"T_kd={args.kd_temperature}, weight_kd={args.weight_kd}, weight_kd_e1={args.weight_kd_e1}, "
+            f"T_kd={args.kd_temperature}, weight_kd={args.weight_kd}, "
+            f"weight_kd_e1_base={args.weight_kd_e1_base}, weight_kd_e1_rescue={args.weight_kd_e1_rescue}, "
             f"weight_cov={args.weight_cov}, weight_div={args.weight_div}"
         )
         if args.num_experts >= 2:
             print(
-                "[STAT] Dynamic E0 vs E1 KD Target (Router-Based, Complementary Correction):\n"
-                "         - E0: Router's top-1 expert (per position) learns full teacher at ALL positions (maintain R@1)\n"
-                "         - E1: Router's 2nd expert (per position) learns teacher ONLY at positions where E0 makes errors (complementary correction → R@K)\n"
-                "         - Coverage loss: ONLY applied to router top-2 (E0+E1 union), NOT all 8 experts\n"
+                "[STAT] Dynamic E0 vs E1 KD Target (Router-Based, Mixed Supervision):\n"
+                "         - E0: Router's top-1 expert learns full teacher at ALL positions (weight=1.0, maintain R@1)\n"
+                "         - E1 Base: Router's 2nd expert learns teacher at ALL positions (weight=0.2, prevent idle degradation)\n"
+                "         - E1 Rescue: Router's 2nd expert focuses on E0 error positions (weight=3.0, complementary correction → R@K)\n"
+                "         - Coverage loss: ONLY applied to router top-2 (E0+E1 union), NOT all 8 experts (weight=0.3)\n"
                 "           * E0+E1 maximize teacher coverage together (inference uses their union)\n"
                 "           * E2-E7 serve as pure backup (no forced coverage → less waste)\n"
                 "         - Per-position union: Each position computes its own E0+E1 union independently"
@@ -262,15 +273,19 @@ def train_phase0(args):
     
     # First step sanity check
     if accelerator.is_local_main_process:
-        n_train = sum(p.numel() for p in moe_head.parameters() if p.requires_grad)
+        n_adapter = sum(p.numel() for p in adapter_model.parameters() if p.requires_grad)
+        n_train_moe = sum(p.numel() for p in moe_head.parameters() if p.requires_grad)
         n_router = sum(p.numel() for p in moe_head.router.parameters() if p.requires_grad)
         n_experts = sum(p.numel() for p in moe_head.experts.parameters() if p.requires_grad)
-        print(f"[Phase0-Train] MoE Parameters:")
-        print(f"         - Router: {n_router/1e6:.2f}M")
-        print(f"         - Experts (8x): {n_experts/1e6:.2f}M")
-        print(f"         - Total trainable: {n_train/1e6:.2f}M")
+        print(f"[Phase0-Train] Trainable Parameters:")
+        print(f"         - Adapter: {n_adapter/1e6:.2f}M (lr={args.adapter_lr})")
+        print(f"         - MoE Router: {n_router/1e6:.2f}M (lr={args.lr})")
+        print(f"         - MoE Experts (8x): {n_experts/1e6:.2f}M (lr={args.lr})")
+        print(f"         - Total trainable: {(n_adapter+n_train_moe)/1e6:.2f}M")
         print(f"         - Expert intermediate size: {moe_head.module.expert_intermediate_size if hasattr(moe_head, 'module') else moe_head.expert_intermediate_size}")
         print(f"[Phase0-Train] Training Strategy:")
+        print(f"         - Adapter: UNFROZEN with differential LR (1/10 of MoE) to prevent forgetting")
+        print(f"         - E1 Mixed Supervision: Base (weight={args.weight_kd_e1_base}) + Rescue (weight={args.weight_kd_e1_rescue})")
         print(f"         - Stage 1 (0-500): Focus on E0/E1 KD (cov=0, bal={args.weight_bal})")
         print(f"         - Stage 2 (500-5000): +Diversity (div={args.weight_div})")
         print(f"         - Stage 3 (5000+): +Coverage ramp (0.1→0.3 over 10k steps)")
@@ -312,13 +327,12 @@ def train_phase0(args):
                     (H_teacher_pos * loss_mask).sum().item() / (loss_mask.sum().item() + 1e-8)
                 )
 
-            # 2) Adapter forward (frozen)
-            with torch.no_grad():
-                h_adapter = adapter_model.forward_early_stop(
-                    inputs_embeds=h_early,
-                    attention_mask=attention_mask,
-                    use_cache=False,
-                )  # [B, T, H]
+            # 2) Adapter forward (trainable with gradient)
+            h_adapter = adapter_model.forward_early_stop(
+                inputs_embeds=h_early,
+                attention_mask=attention_mask,
+                use_cache=False,
+            )  # [B, T, H]
 
             # 3) MoE head forward with dynamic routing
             expert_logits, router_probs = moe_head(h_adapter)  # [B, T, E, V], [B, T, E]
@@ -342,13 +356,20 @@ def train_phase0(args):
             kd_e0 = (kd_e0_per_pos * loss_mask).sum() / (loss_mask.sum() + 1e-8)
             kd_e0 = kd_e0 * (T_kd * T_kd)
 
-            # E1 KD: only at E0 error positions (E1 = router's 2nd expert at each position)
-            kd_e1 = torch.tensor(0.0, device=device)
+            # ✅ E1 Mixed Supervision: Base (prevent forgetting) + Rescue (core mission)
+            kd_e1_base = torch.tensor(0.0, device=device)
+            kd_e1_rescue = torch.tensor(0.0, device=device)
             e0_err_rate = 0.0
             if E >= 2 and expert_logits_topk.size(2) >= 2:
                 logits_e1 = expert_logits_topk[:, :, 1, :].float()  # [B, T, V]
                 logprob_e1 = F.log_softmax(logits_e1 / T_kd, dim=-1)
 
+                # E1 Base: Learn teacher at ALL positions (prevent idle degradation)
+                kd_e1_base_per_pos = -(teacher_prob * logprob_e1).sum(dim=-1)  # [B, T]
+                kd_e1_base = (kd_e1_base_per_pos * loss_mask).sum() / (loss_mask.sum() + 1e-8)
+                kd_e1_base = kd_e1_base * (T_kd * T_kd)
+
+                # E1 Rescue: Focus learning on E0 error positions (complementary correction)
                 with torch.no_grad():
                     pred_e0 = torch.argmax(logits_e0, dim=-1)  # [B, T]
                     error_mask = ((pred_e0 != teacher_top1) & (loss_mask > 0)).float()  # [B, T]
@@ -357,12 +378,16 @@ def train_phase0(args):
                     e0_err_rate = float(err_tokens / total_tokens)
 
                 if error_mask.sum().item() > 0:
-                    kd_e1_per_pos = -(teacher_prob * logprob_e1).sum(dim=-1)  # [B, T]
-                    kd_e1 = (kd_e1_per_pos * error_mask).sum() / (error_mask.sum() + 1e-8)
-                    kd_e1 = kd_e1 * (T_kd * T_kd)
+                    kd_e1_rescue_per_pos = -(teacher_prob * logprob_e1).sum(dim=-1)  # [B, T]
+                    kd_e1_rescue = (kd_e1_rescue_per_pos * error_mask).sum() / (error_mask.sum() + 1e-8)
+                    kd_e1_rescue = kd_e1_rescue * (T_kd * T_kd)
 
-            # 🎯 KEY: E1 gets higher weight (2x by default) since it trains on fewer samples
-            kd_loss = args.weight_kd * kd_e0 + args.weight_kd_e1 * kd_e1
+            # 🔥 Mixed KD Loss: E0 (full) + E1_base (0.1, maintain activity) + E1_rescue (5.0, core mission)
+            kd_loss = (
+                args.weight_kd * kd_e0
+                + args.weight_kd_e1_base * kd_e1_base
+                + args.weight_kd_e1_rescue * kd_e1_rescue
+            )
 
             # 5) Coverage loss: Per-position union, ONLY for router top-2 (E0+E1)
             # 🎯 KEY CHANGE: Focus coverage on experts router actually uses (E0, E1)
@@ -477,7 +502,10 @@ def train_phase0(args):
 
             optimizer.zero_grad()
             accelerator.backward(loss)
-            accelerator.clip_grad_norm_(train_params, max_norm=1.0)
+            # Clip gradients for all trainable parameters (adapter + MoE)
+            all_train_params = list(adapter_model.parameters()) + list(moe_head.parameters())
+            all_train_params = [p for p in all_train_params if p.requires_grad]
+            accelerator.clip_grad_norm_(all_train_params, max_norm=1.0)
             optimizer.step()
 
             epoch_loss += loss.item()
@@ -544,7 +572,7 @@ def train_phase0(args):
             if accelerator.is_local_main_process and global_step == 1:
                 print(
                     f"[Metrics] H_teacher={H_teacher:.3f} | "
-                    f"KD_loss={kd_loss.item():.4f} (e0={kd_e0.item():.4f} + e1={kd_e1.item():.4f}) | "
+                    f"KD_loss={kd_loss.item():.4f} (e0={kd_e0.item():.4f} + e1_base={kd_e1_base.item():.4f} + e1_rescue={kd_e1_rescue.item():.4f}) | "
                     f"E0_err_rate={e0_err_rate:.4f} | "
                     f"cos_sim={cosine_mean:.4f}"
                 )
@@ -569,7 +597,7 @@ def train_phase0(args):
                 print(
                     f"[Phase0-Train][step {global_step}] | "
                     f"loss={loss.item():.4f} | "
-                    f"kd_e0={kd_e0.item():.4f} kd_e1={kd_e1.item():.4f} | "
+                    f"kd_e0={kd_e0.item():.4f} kd_e1_base={kd_e1_base.item():.4f} kd_e1_rescue={kd_e1_rescue.item():.4f} | "
                     f"cov={cov_loss.item():.4f}(w={weight_cov_effective:.3f}) div={div_loss.item():.4f} bal={bal_loss.item():.4f} | "
                     f"H_teacher={H_teacher:.3f} E0_err={e0_err_rate:.4f} RouterH={router_entropy:.3f}"
                 )
@@ -705,14 +733,16 @@ if __name__ == "__main__":
     parser.add_argument("--top_k", type=int, default=2)
     parser.add_argument("--moe_inter_dim", type=int, default=1024, help="Expert intermediate dimension (default 1024, much smaller than 4*4096=16384)")
 
-    parser.add_argument("--lr", type=float, default=1e-4)
+    parser.add_argument("--lr", type=float, default=1e-4, help="Learning rate for MoE head (default 1e-4)")
+    parser.add_argument("--adapter_lr", type=float, default=1e-5, help="Learning rate for adapter (default 1e-5, 1/10 of MoE LR to prevent forgetting)")
     parser.add_argument("--weight_decay", type=float, default=0.0)
     parser.add_argument("--epochs", type=int, default=1)
     parser.add_argument("--kd_temperature", type=float, default=1.7)
-    parser.add_argument("--weight_kd", type=float, default=1.0)
-    parser.add_argument("--weight_kd_e1", type=float, default=2.0, help="Higher weight for E1 residual learning (default 2.0 since E1 trains on fewer samples)")
-    parser.add_argument("--weight_cov", type=float, default=0.0)
-    parser.add_argument("--weight_div", type=float, default=0.05)
+    parser.add_argument("--weight_kd", type=float, default=1.0, help="Weight for E0 KD loss (default 1.0)")
+    parser.add_argument("--weight_kd_e1_base", type=float, default=0.2, help="E1 base KD weight at all positions to prevent forgetting (default 0.2)")
+    parser.add_argument("--weight_kd_e1_rescue", type=float, default=3.0, help="E1 rescue KD weight at E0 error positions for complementary correction (default 3.0)")
+    parser.add_argument("--weight_cov", type=float, default=0.3, help="Coverage loss weight (default 0.3, stronger than before to maximize E0+E1 union coverage)")
+    parser.add_argument("--weight_div", type=float, default=0.01, help="Diversity loss weight (default 0.01, reduced since coverage already encourages differentiation)")
     parser.add_argument("--weight_bal", type=float, default=0.01, help="Router load balance loss weight")
     parser.add_argument("--cov_topk", type=int, default=8)
     parser.add_argument("--log_interval", type=int, default=1000)
