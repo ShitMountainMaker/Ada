@@ -19,7 +19,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 from datasets import load_dataset
 from fastchat.model.model_adapter import get_conversation_template
 
-bigname="/cache/CKPT/vicuna-7b-v1.3/"
+bigname="cache/CKPT/vicuna-7b-v1.3/"
 
 def longest_common_prefix(list1, list2):
     prefix_length = 0
@@ -38,7 +38,7 @@ def longest_common_prefix(list1, list2):
 def build_dataset_rank(
         tokenizer, split="train",
         select=None,
-        data_path = "/cache/CKPT/ShareGPT_V4.3_unfiltered_cleaned_split.json"
+        data_path = "cache/CKPT/ShareGPT_V4.3_unfiltered_cleaned_split.json"
 ):
     ds = load_dataset('json', data_files=data_path)
     
@@ -72,7 +72,7 @@ def build_dataset_rank(
             input_ids = tokenizer(
                 conversation,
                 return_tensors="pt",
-                max_length=tokenizer.model_max_length,
+                max_length=2048,
                 truncation=True,
             ).input_ids[0]
             loss_mask=torch.ones_like(input_ids)
@@ -153,6 +153,9 @@ def ge(data):
     # deeper layers
     td[f"hidden_state_layer4"] = outs_big.hidden_states[4].cpu()[0]
     td[f"hidden_state_layer6"] = outs_big.hidden_states[6].cpu()[0]
+    td[f"hidden_state_layer8"] = outs_big.hidden_states[8].cpu()[0]
+    td[f"hidden_state_layer10"] = outs_big.hidden_states[10].cpu()[0]
+    td[f"hidden_state_layer12"] = outs_big.hidden_states[12].cpu()[0]
     td[f"hidden_state"] = outs_big.hidden_states[-1].cpu()[0]
     return td
 

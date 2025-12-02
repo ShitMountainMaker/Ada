@@ -182,6 +182,7 @@ def get_model_answers(
                         model,
                         tokenizer,
                         max_new_tokens,
+                        sample_id=f"{question['question_id']}_choice{i}_turn{j}",
                         **kwargs,
                     )
                     torch.cuda.synchronize()
